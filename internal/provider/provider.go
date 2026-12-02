@@ -58,6 +58,7 @@ type AnthropicProviderModel struct {
 	AWS           types.Object `tfsdk:"aws"`
 	GoogleCloud   types.Object `tfsdk:"google_cloud"`
 	CLI           types.Object `tfsdk:"cli"`
+	BaseURL       types.String `tfsdk:"base_url"`
 }
 
 func (p *AnthropicProvider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -115,6 +116,14 @@ func (p *AnthropicProvider) Schema(ctx context.Context, req provider.SchemaReque
 			"aws":          awsSchema(),
 			"google_cloud": googleCloudSchema(),
 			"cli":          cliSchema(),
+			"base_url": schema.StringAttribute{
+				Optional: true,
+				Description: "Base URL of the first-party SDK clients: the requests of the standard and OAuth clients, the token " +
+					"exchanges of the federation and api_federation blocks, and the host a cli profile must target. Takes " +
+					"precedence over the ANTHROPIC_BASE_URL environment variable, which otherwise applies; set it to pin the " +
+					"provider to the API when that variable points elsewhere, such as an inference proxy. The key-backed Admin " +
+					"API client always targets https://api.anthropic.com, and the aws and google_cloud blocks have their own.",
+			},
 		},
 	}
 }
@@ -243,6 +252,13 @@ func (p *AnthropicProvider) Configure(ctx context.Context, req provider.Configur
 		return
 	}
 
+	if data.BaseURL.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("base_url"), "Unknown Base URL",
+			"base_url depends on a value that is not known until apply. Provider configuration must be known at plan time.")
+		return
+	}
+	baseURL := data.BaseURL.ValueString()
+
 	// The SDK clients would refuse an unparsable ANTHROPIC_BASE_URL with an
 	// error that quotes it, user information included. Only they read it: the
 	// key-backed admin client has a fixed base URL, so an admin-only
@@ -250,7 +266,7 @@ func (p *AnthropicProvider) Configure(ctx context.Context, req provider.Configur
 	// the variable with the profile's base_url and quotes it when they differ:
 	// stripping the user information needs a parsable URL (#553).
 	if apiKey != "" || authToken != "" || federation != nil || apiFederation != nil || !data.CLI.IsNull() {
-		resp.Diagnostics.Append(checkBaseURL(path.Empty(), "", "", "ANTHROPIC_BASE_URL")...)
+		resp.Diagnostics.Append(checkBaseURL(path.Root("base_url"), "base_url", baseURL, "ANTHROPIC_BASE_URL")...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -273,7 +289,7 @@ func (p *AnthropicProvider) Configure(ctx context.Context, req provider.Configur
 		}
 	}
 	if data.AuthToken.IsNull() && authToken == "" && federation == nil {
-		cliConfig, diags = resolveCLI(ctx, data.CLI)
+		cliConfig, diags = resolveCLI(ctx, data.CLI, baseURL)
 		resp.Diagnostics.Append(diags...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -318,20 +334,20 @@ func (p *AnthropicProvider) Configure(ctx context.Context, req provider.Configur
 		if workspaceID != "" {
 			opts = append(opts, option.WithHeader("anthropic-workspace-id", workspaceID))
 		}
-		pd.Client = newSDKClient(true, opts...)
+		pd.Client = newSDKClient(baseURL, true, opts...)
 	}
 	if adminApiKey != "" {
 		pd.AdminClient = admin.NewClient(adminApiKey)
 		pd.AdminKeyClient = pd.AdminClient
 	}
 	if authToken != "" {
-		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(false, option.WithAuthToken(authToken))}
+		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(baseURL, false, option.WithAuthToken(authToken))}
 	}
 	// The SDK caches each exchanged token and exchanges again shortly before
 	// it expires, calling the identity source each time. The two blocks mint
 	// two tokens, one per rule, since a rule carries a single scope.
 	if federation != nil {
-		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(false,
+		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(baseURL, false,
 			option.WithFederationTokenProvider(federation.identity, federation.options),
 		)}
 	}
@@ -340,12 +356,12 @@ func (p *AnthropicProvider) Configure(ctx context.Context, req provider.Configur
 		// workspace-scoped, and the SDK states the header does not apply to
 		// federated tokens. The workspace was passed to the exchange above.
 		// No Basic header either: the federation middleware sets Authorization.
-		pd.Client = newSDKClient(false, option.WithFederationTokenProvider(apiFederation.identity, apiFederation.options))
+		pd.Client = newSDKClient(baseURL, false, option.WithFederationTokenProvider(apiFederation.identity, apiFederation.options))
 	}
 	if cliConfig != nil {
 		// Quiet: the provider already rejects the static credentials the
 		// SDK's shadowing warning is about.
-		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(false, option.WithConfigQuiet(cliConfig))}
+		pd.OAuthClient = &providerdata.OAuthClient{Client: newSDKClient(baseURL, false, option.WithConfigQuiet(cliConfig))}
 	}
 	// Without an admin_api_key, the OAuth client's bearer backs the Admin API
 	// resources: the Admin API accepts an org:admin token (#524). An unknown
@@ -445,10 +461,11 @@ func resolveCredential(configValue types.String, envVar string) string {
 // stamp its workspace_id on every request — neither of which appears anywhere
 // in the Terraform configuration.
 //
-// The provider resolves credentials itself, so the only environment variable
-// still worth honouring is ANTHROPIC_BASE_URL, which the marker option also
-// skips. It is read with an explicit emptiness check: an exported-but-empty
-// value must not replace the SDK's production default with "".
+// The provider resolves credentials itself, and the base URL too: baseURL is
+// the base_url attribute, and when that is empty ANTHROPIC_BASE_URL, which the
+// marker option also skips. Both are read with an explicit emptiness check: an
+// exported-but-empty value must not replace the SDK's production default
+// with "".
 //
 // Its user information (user:password@) is taken out of the URL, so that no
 // request URL, and so no SDK error, carries the password
@@ -458,8 +475,8 @@ func resolveCredential(configValue types.String, envVar string) string {
 // token sets that header itself, and the SDK's federation middleware stands
 // down when it finds one already set, so those clients get no Basic header,
 // as net/http sent them none.
-func newSDKClient(basicAuth bool, explicit ...option.RequestOption) *anthropic.Client {
-	baseURL, credentials := platform.BaseURLWithoutUserInfo("", "ANTHROPIC_BASE_URL", basicAuth)
+func newSDKClient(configuredBaseURL string, basicAuth bool, explicit ...option.RequestOption) *anthropic.Client {
+	baseURL, credentials := platform.BaseURLWithoutUserInfo(configuredBaseURL, "ANTHROPIC_BASE_URL", basicAuth)
 	opts := append([]option.RequestOption{option.WithoutEnvironmentDefaults()}, credentials...)
 	opts = append(opts, explicit...)
 	if baseURL != "" {

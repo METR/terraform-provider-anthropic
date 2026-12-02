@@ -103,8 +103,9 @@ func (p cliProfile) hasAdminScope() bool {
 }
 
 // resolveCLI returns the profile's config, ready for option.WithConfig, or nil
-// when the cli block is absent.
-func resolveCLI(ctx context.Context, obj types.Object) (*config.Config, diag.Diagnostics) {
+// when the cli block is absent. baseURL is the provider's base_url attribute,
+// empty when unset.
+func resolveCLI(ctx context.Context, obj types.Object, baseURL string) (*config.Config, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if obj.IsNull() {
 		return nil, diags
@@ -153,10 +154,10 @@ func resolveCLI(ctx context.Context, obj types.Object) (*config.Config, diag.Dia
 			err = fmt.Errorf("profile %q is for organization %s, not %s", name, p.organizationID(), configured)
 		}
 	} else {
-		p, err = findCLIProfile(dir, orgID)
+		p, err = findCLIProfile(dir, orgID, baseURL)
 	}
 	if err == nil {
-		err = checkCLIProfile(p)
+		err = checkCLIProfile(p, baseURL)
 	}
 	if err != nil {
 		diags.AddAttributeError(path.Root("cli"), "Unusable Anthropic CLI Profile", err.Error())
@@ -195,7 +196,7 @@ func resolveCLI(ctx context.Context, obj types.Object) (*config.Config, diag.Dia
 // Profiles that cannot be read are set aside with the unusable ones: they
 // are someone else's problem until nothing else matches, and then the error
 // says why each was rejected.
-func findCLIProfile(dir, orgID string) (*cliProfile, error) {
+func findCLIProfile(dir, orgID, baseURL string) (*cliProfile, error) {
 	if orgID == "" {
 		return nil, errors.New("name a profile with cli.profile or ANTHROPIC_PROFILE, or set cli.organization_id or " +
 			"ANTHROPIC_ORGANIZATION_ID so the provider can find one")
@@ -222,7 +223,7 @@ func findCLIProfile(dir, orgID string) (*cliProfile, error) {
 		}
 		// A stale login beside a working one is common after logging in
 		// again under another name; it should not make discovery ambiguous.
-		if err := checkCLIProfile(p); err != nil {
+		if err := checkCLIProfile(p, baseURL); err != nil {
 			unusable = append(unusable, err)
 			continue
 		}
@@ -250,18 +251,19 @@ func findCLIProfile(dir, orgID string) (*cliProfile, error) {
 // checkCLIProfile rejects a profile the SDK could not authenticate with, so
 // the failure names the profile and the fix at configure time instead of
 // surfacing on the first request.
-func checkCLIProfile(p *cliProfile) error {
+func checkCLIProfile(p *cliProfile, baseURL string) error {
 	if t := p.config.AuthenticationInfo.Type; t != config.AuthenticationTypeUserOAuth {
 		return fmt.Errorf("profile %q authenticates with %s, not an interactive login; configure the federation block instead", p.name, t)
 	}
 
+	// The provider's base URL is base_url, or else ANTHROPIC_BASE_URL.
 	// Without its user information, as newSDKClient sends it (the bearer
 	// client drops it): a password in ANTHROPIC_BASE_URL must not reach the
 	// diagnostic below, and a profile never carries one. A profile with no
 	// base_url targets production and is compared too: otherwise an
 	// ANTHROPIC_BASE_URL exported for a gateway or a staging host would
 	// receive the production login, refresh token included.
-	providerBaseURL, _ := platform.BaseURLWithoutUserInfo("", "ANTHROPIC_BASE_URL", false)
+	providerBaseURL, _ := platform.BaseURLWithoutUserInfo(baseURL, "ANTHROPIC_BASE_URL", false)
 	if providerBaseURL == "" {
 		providerBaseURL = defaultBaseURL
 	}
@@ -270,7 +272,7 @@ func checkCLIProfile(p *cliProfile) error {
 		profileBaseURL = defaultBaseURL
 	}
 	if strings.TrimRight(profileBaseURL, "/") != strings.TrimRight(providerBaseURL, "/") {
-		return fmt.Errorf("profile %q targets %s but the provider targets %s; set ANTHROPIC_BASE_URL to match or use another profile",
+		return fmt.Errorf("profile %q targets %s but the provider targets %s; set base_url or ANTHROPIC_BASE_URL to match or use another profile",
 			p.name, profileBaseURL, providerBaseURL)
 	}
 

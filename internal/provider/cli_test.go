@@ -371,6 +371,22 @@ func TestConfigureCLIRejectsProfileBaseURL(t *testing.T) {
 	wantContains(t, cliError(t, map[string]string{"profile": "admin"}), "staging.example.invalid", "ANTHROPIC_BASE_URL")
 }
 
+// TestConfigureCLIComparesProfileWithBaseURL: base_url, not ANTHROPIC_BASE_URL,
+// is the host a production profile is checked against when both are set.
+func TestConfigureCLIComparesProfileWithBaseURL(t *testing.T) {
+	clearCredentialEnv(t)
+	writeCLIProfile(t, cliConfigDir(t), "admin", adminLogin(testOrg, "sk-ant-oat01-admin"))
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.invalid")
+
+	resp := configureProvider(t, map[string]tftypes.Value{
+		"base_url": tftypes.NewValue(tftypes.String, defaultBaseURL),
+		"cli":      cliValue(t, map[string]string{"profile": "admin"}),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", resp.Diagnostics.Errors())
+	}
+}
+
 func TestConfigureCLIWarnsWithoutAdminScope(t *testing.T) {
 	clearCredentialEnv(t)
 	login := adminLogin(testOrg, "sk-ant-oat01-everyday")
@@ -591,7 +607,7 @@ func TestConfigureCLIAcceptsProductionBaseURL(t *testing.T) {
 
 	var sent string
 	errStop := fmt.Errorf("stop")
-	client := newSDKClient(true, option.WithAPIKey("unused"), option.WithMaxRetries(0),
+	client := newSDKClient("", true, option.WithAPIKey("unused"), option.WithMaxRetries(0),
 		option.WithMiddleware(func(r *http.Request, _ option.MiddlewareNext) (*http.Response, error) {
 			sent = r.URL.Scheme + "://" + r.URL.Host
 			return nil, errStop
